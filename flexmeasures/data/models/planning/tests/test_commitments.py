@@ -2772,6 +2772,62 @@ def test_ems_flow_commitment_binds_all_devices():
     assert planned_costs == pytest.approx(0)
 
 
+def test_ems_level_flow_commitment_is_not_a_free_row(app):
+    """Regression for #2286: EMS-level flow commitments must be equalities, not free rows.
+
+    When ``ems_flow_commitment_equalities`` returned (None, expr, None), Pyomo dropped
+    the rows and deviation variables were uncoupled from device flow, yielding an
+    unbounded model (``infeasibleOrUnbounded`` with priced deviations).
+    """
+    app.config["FLEXMEASURES_LP_SOLVER"] = "appsi_highs"
+
+    start = pd.Timestamp("2026-01-01T00:00+01")
+    resolution = pd.Timedelta("PT1H")
+    index = initialize_index(start=start, end=start + 6 * resolution, resolution=resolution)
+    batt = pd.DataFrame(
+        {
+            "min": 0,
+            "max": 10,
+            "equals": np.nan,
+            "derivative min": -5,
+            "derivative max": 5,
+            "derivative equals": np.nan,
+            "derivative down efficiency": 0.95,
+            "derivative up efficiency": 0.95,
+        },
+        index=index,
+    )
+    ems_constraints = pd.DataFrame(
+        {"derivative min": -15.0, "derivative max": 15.0}, index=index
+    )
+    price = pd.Series(np.linspace(10, 60, len(index)), index=index)
+    commitments = [
+        FlowCommitment(
+            name="net energy",
+            index=index,
+            quantity=pd.Series(0.0, index=index),
+            upwards_deviation_price=price,
+            downwards_deviation_price=price,
+        )
+    ]
+
+    with app.app_context():
+        _, planned_costs, results, model = device_scheduler(
+            device_constraints=[batt],
+            ems_constraints=ems_constraints,
+            commitments=commitments,
+            initial_stock=[5.0],
+        )
+
+    assert results.solver.termination_condition == "optimal"
+    assert np.isfinite(planned_costs)
+    for _, constraint in model.ems_power_commitment_equalities.items():
+        assert constraint.lower is not None
+        assert constraint.upper is not None
+        assert float(constraint.lower) == 0.0
+        assert float(constraint.upper) == 0.0
+
+
 def test_commitment_commodity_does_not_bind_other_commodity_devices():
     """A commitment
     listed under the flex-context's `commitments` should only bind devices of its own
